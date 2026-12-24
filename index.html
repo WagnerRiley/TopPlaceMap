@@ -15,12 +15,13 @@
     border-radius: 20px; font: 14px/1.3 -apple-system, system-ui, sans-serif;
     box-shadow: 0 1px 6px rgba(0,0,0,0.3); text-align: center; display: none;
   }
-  .locate-btn {
+  .ctrl-btn {
     width: 44px; height: 44px; background: #fff; border: none; border-radius: 8px;
-    box-shadow: 0 1px 5px rgba(0,0,0,0.35); cursor: pointer;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.35); cursor: pointer; padding: 0;
     display: flex; align-items: center; justify-content: center;
   }
-  .locate-btn.following svg circle.inner { fill: #2a7de1; }
+  .ctrl-btn.following svg circle.inner { fill: #2a7de1; }
+  .north { pointer-events: none; }
 </style>
 </head>
 <body>
@@ -31,9 +32,10 @@
 <script>
 // ============================================================================
 // No numbers to edit. Upload these two files from QGIS next to this page:
-//   map.jpg  - the exported map (project CRS EPSG:3857)
+//   map.jpg  - the exported map (project CRS EPSG:3857; rotation is fine)
 //   map.jgw  - the world file QGIS writes when "Append georeference
-//              information" is ticked. It holds the image's exact position.
+//              information" is ticked. It holds the image's exact position
+//              and rotation.
 // ============================================================================
 const IMAGE = 'map.jpg';
 const WORLD_FILE = 'map.jgw';
@@ -41,12 +43,40 @@ const WORLD_FILE = 'map.jgw';
 const status = document.getElementById('status');
 function showStatus(msg) { status.textContent = msg; status.style.display = msg ? 'block' : 'none'; }
 
-const map = L.map('map', { attributionControl: false, maxZoom: 21 });
-let bounds = null;
+// The map is shown in image pixels, exactly as exported (rotation kept).
+// Leaflet's "Simple" CRS: lat = -(pixels down), lng = pixels across.
+const map = L.map('map', {
+  crs: L.CRS.Simple, attributionControl: false,
+  minZoom: -8, maxZoom: 4, zoomSnap: 0.25, zoomDelta: 0.5
+});
 
-// Read the world file and the image size, then place the image exactly.
-// World file lines: pixel width, rotation, rotation, pixel height (negative),
-// x and y of the CENTRE of the top-left pixel (EPSG:3857 metres).
+let W, H, world, imageBounds, centreLatLng, metresPerPixel;
+
+// Web Mercator (EPSG:3857) metres from latitude/longitude
+function toMercator(latlng) {
+  const p = L.Projection.SphericalMercator.project(latlng);
+  return [p.x, p.y];
+}
+
+// GPS position -> position on the image (in this page's pixel coordinates)
+function gpsToImage(latlng) {
+  const [x, y] = toMercator(latlng);
+  const { A, B, C, D, E, F } = world;
+  const det = A * E - B * D;
+  const dx = x - C, dy = y - F;
+  const col = (E * dx - B * dy) / det;   // pixel centres
+  const row = (-D * dx + A * dy) / det;
+  return L.latLng(-(row + 0.5), col + 0.5);
+}
+
+// Image position -> latitude/longitude (used for distances)
+function imageToGps(col, row) {
+  const { A, B, C, D, E, F } = world;
+  const x = A * col + B * row + C;
+  const y = D * col + E * row + F;
+  return L.Projection.SphericalMercator.unproject(L.point(x, y));
+}
+
 Promise.all([
   fetch(WORLD_FILE).then((r) => { if (!r.ok) throw new Error('world file'); return r.text(); }),
   new Promise((resolve, reject) => {
@@ -56,22 +86,24 @@ Promise.all([
     img.src = IMAGE;
   })
 ]).then(([text, img]) => {
-  const v = text.trim().split(/\s+/).map(Number);
-  const [A, , , E, C, F] = v;
-  const west  = C - A / 2;
-  const north = F - E / 2;
-  const east  = west + A * img.naturalWidth;
-  const south = north + E * img.naturalHeight;
+  // World file order: A, D, B, E, C, F
+  const [A, D, B, E, C, F] = text.trim().split(/\s+/).map(Number);
+  world = { A, B, C, D, E, F };
+  W = img.naturalWidth;
+  H = img.naturalHeight;
 
-  const sw = L.Projection.SphericalMercator.unproject(L.point(west, south));
-  const ne = L.Projection.SphericalMercator.unproject(L.point(east, north));
-  bounds = L.latLngBounds(sw, ne);
-
-  L.imageOverlay(IMAGE, bounds).addTo(map);
-  map.setMaxBounds(bounds.pad(0.6));
+  imageBounds = L.latLngBounds([-H, 0], [0, W]);
+  L.imageOverlay(IMAGE, imageBounds).addTo(map);
+  map.setMaxBounds(imageBounds.pad(0.5));
   map.options.maxBoundsViscosity = 1.0;
-  map.fitBounds(bounds);
+  map.fitBounds(imageBounds);
   map.setMinZoom(map.getZoom() - 1);
+
+  // Ground size of one pixel (Mercator metres x cos(latitude))
+  centreLatLng = imageToGps(W / 2 - 0.5, H / 2 - 0.5);
+  metresPerPixel = Math.hypot(A, D) * Math.cos(centreLatLng.lat * Math.PI / 180);
+
+  addNorthArrow();
   startLocating();
 }).catch((err) => {
   showStatus(err.message === 'world file'
@@ -79,13 +111,36 @@ Promise.all([
     : 'Could not load map.jpg.');
 });
 
+// ---------- North arrow (the map is rotated, so show where north is) ----------
+function addNorthArrow() {
+  const { A, B, D, E } = world;
+  const det = A * E - B * D;
+  // Pixel direction of one metre north (+y in Mercator)
+  const dCol = -B / det, dRow = A / det;
+  const angle = Math.atan2(dCol, -dRow) * 180 / Math.PI;  // clockwise from screen-up
+
+  const North = L.Control.extend({
+    options: { position: 'topright' },
+    onAdd: function () {
+      const div = L.DomUtil.create('div', 'ctrl-btn north');
+      div.innerHTML =
+        `<svg width="30" height="30" viewBox="0 0 30 30" style="transform: rotate(${angle}deg)">` +
+        '<path d="M15 3 L21 20 L15 16 L9 20 Z" fill="#c8553d"/>' +
+        '<text x="15" y="29" text-anchor="middle" font-size="9" font-family="system-ui" ' +
+        'font-weight="700" fill="#333">N</text></svg>';
+      return div;
+    }
+  });
+  new North().addTo(map);
+}
+
 // ---------- "You are here" dot ----------
 let dot = null, ring = null, lastPos = null, following = false;
 
 const LocateControl = L.Control.extend({
   options: { position: 'topright' },
   onAdd: function () {
-    const btn = L.DomUtil.create('button', 'locate-btn');
+    const btn = L.DomUtil.create('button', 'ctrl-btn');
     btn.title = 'Show my location';
     btn.innerHTML =
       '<svg width="24" height="24" viewBox="0 0 24 24">' +
@@ -97,7 +152,7 @@ const LocateControl = L.Control.extend({
       if (!lastPos) { showStatus('Finding your location…'); return; }
       following = !following;
       btn.classList.toggle('following', following);
-      if (following) map.setView(lastPos, Math.max(map.getZoom(), 18));
+      if (following) map.setView(lastPos, Math.max(map.getZoom(), 0));
     });
     this.btn = btn;
     return btn;
@@ -105,41 +160,47 @@ const LocateControl = L.Control.extend({
 });
 const locateControl = new LocateControl().addTo(map);
 
-// Stop following when the user drags the map themselves
 map.on('dragstart', () => {
   following = false;
   locateControl.btn.classList.remove('following');
 });
 
-map.on('locationfound', (e) => {
-  lastPos = e.latlng;
+function onPosition(pos) {
+  const gps = L.latLng(pos.coords.latitude, pos.coords.longitude);
+  const here = gpsToImage(gps);
+  const accuracyPx = pos.coords.accuracy / metresPerPixel;
+  lastPos = here;
+
   if (!dot) {
-    ring = L.circle(e.latlng, { radius: e.accuracy, color: '#2a7de1', weight: 1,
-                                 fillColor: '#2a7de1', fillOpacity: 0.12 }).addTo(map);
-    dot = L.circleMarker(e.latlng, { radius: 8, color: '#fff', weight: 3,
-                                      fillColor: '#2a7de1', fillOpacity: 1 }).addTo(map);
+    // Accuracy ring drawn in image pixels (radius converted from metres)
+    ring = L.circle(here, { radius: accuracyPx, color: '#2a7de1', weight: 1,
+                            fillColor: '#2a7de1', fillOpacity: 0.12 }).addTo(map);
+    dot = L.circleMarker(here, { radius: 8, color: '#fff', weight: 3,
+                                 fillColor: '#2a7de1', fillOpacity: 1 }).addTo(map);
   } else {
-    dot.setLatLng(e.latlng);
-    ring.setLatLng(e.latlng).setRadius(e.accuracy);
+    dot.setLatLng(here);
+    ring.setLatLng(here).setRadius(accuracyPx);
   }
 
-  if (bounds.contains(e.latlng)) {
+  if (imageBounds.contains(here)) {
     showStatus('');
   } else {
-    const km = map.distance(e.latlng, bounds.getCenter()) / 1000;
+    const km = gps.distanceTo(centreLatLng) / 1000;
     showStatus(`You're ${km < 10 ? km.toFixed(1) : Math.round(km)} km from the property`);
   }
-  if (following) map.panTo(e.latlng);
-});
+  if (following) map.panTo(here);
+}
 
-map.on('locationerror', (e) => {
-  showStatus(e.code === 1
+function onError(err) {
+  showStatus(err.code === 1
     ? 'Location is turned off. Allow location access for this site to see where you are.'
     : 'Waiting for GPS…');
-});
+}
 
 function startLocating() {
-  map.locate({ watch: true, enableHighAccuracy: true, setView: false, maximumAge: 5000 });
+  if (!('geolocation' in navigator)) { showStatus('This browser cannot share location.'); return; }
+  navigator.geolocation.watchPosition(onPosition, onError,
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
 }
 
 // ---------- Offline support (keeps working after the first visit) ----------
