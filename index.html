@@ -31,11 +31,12 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script>
 // ============================================================================
-// No numbers to edit. Upload these two files from QGIS next to this page:
-//   map.jpg  - the exported map (project CRS EPSG:3857; rotation is fine)
-//   map.jgw  - the world file QGIS writes when "Append georeference
-//              information" is ticked. It holds the image's exact position
-//              and rotation.
+// Upload these two files from QGIS next to this page:
+//   map.jpg  - the map exported NORTH-UP (QGIS rotation 0), CRS EPSG:3857
+//   map.jgw  - the world file ("Append georeference information" ticked)
+//
+// The page turns the map to your chosen angle on screen:
+const ROTATION = 142.5;   // degrees clockwise, same as you used in QGIS
 // ============================================================================
 const IMAGE = 'map.jpg';
 const WORLD_FILE = 'map.jgw';
@@ -43,39 +44,44 @@ const WORLD_FILE = 'map.jgw';
 const status = document.getElementById('status');
 function showStatus(msg) { status.textContent = msg; status.style.display = msg ? 'block' : 'none'; }
 
-// The map is shown in image pixels, exactly as exported (rotation kept).
-// Leaflet's "Simple" CRS: lat = -(pixels down), lng = pixels across.
+const rad = ROTATION * Math.PI / 180;
+const cosR = Math.cos(rad), sinR = Math.sin(rad);
+
+// Screen coordinates: the image pixel grid, centred on the image centre and
+// turned clockwise by ROTATION. Leaflet "Simple" CRS: lat = -down, lng = across.
 const map = L.map('map', {
   crs: L.CRS.Simple, attributionControl: false,
   minZoom: -8, maxZoom: 4, zoomSnap: 0.25, zoomDelta: 0.5
 });
 
-let W, H, world, imageBounds, centreLatLng, metresPerPixel;
+let W, H, world, metresPerPixel, centreGps, viewBounds;
 
-// Web Mercator (EPSG:3857) metres from latitude/longitude
-function toMercator(latlng) {
-  const p = L.Projection.SphericalMercator.project(latlng);
-  return [p.x, p.y];
+// Image pixel position (u across, v down, from the top-left edge) -> screen
+function imageToScreen(u, v) {
+  const du = u - W / 2, dv = v - H / 2;
+  const X = cosR * du - sinR * dv;
+  const Y = sinR * du + cosR * dv;
+  return L.latLng(-Y, X);
 }
 
-// GPS position -> position on the image (in this page's pixel coordinates)
+// GPS -> image pixel position, using the north-up world file
 function gpsToImage(latlng) {
-  const [x, y] = toMercator(latlng);
-  const { A, B, C, D, E, F } = world;
-  const det = A * E - B * D;
-  const dx = x - C, dy = y - F;
-  const col = (E * dx - B * dy) / det;   // pixel centres
-  const row = (-D * dx + A * dy) / det;
-  return L.latLng(-(row + 0.5), col + 0.5);
+  const p = L.Projection.SphericalMercator.project(latlng);
+  const col = (p.x - world.C) / world.A;   // pixel centres
+  const row = (p.y - world.F) / world.E;
+  return [col + 0.5, row + 0.5];
 }
 
-// Image position -> latitude/longitude (used for distances)
-function imageToGps(col, row) {
-  const { A, B, C, D, E, F } = world;
-  const x = A * col + B * row + C;
-  const y = D * col + E * row + F;
-  return L.Projection.SphericalMercator.unproject(L.point(x, y));
-}
+// Image overlay that is turned about its own centre
+const RotatedImage = L.ImageOverlay.extend({
+  _turn: function () {
+    const img = this._image;
+    const w = parseFloat(img.style.width), h = parseFloat(img.style.height);
+    img.style.transform += ` translate(${w / 2}px, ${h / 2}px) rotate(${ROTATION}deg) translate(${-w / 2}px, ${-h / 2}px)`;
+  },
+  _reset: function () { L.ImageOverlay.prototype._reset.call(this); this._turn(); },
+  _animateZoom: function (e) { L.ImageOverlay.prototype._animateZoom.call(this, e); this._turn(); }
+});
 
 Promise.all([
   fetch(WORLD_FILE).then((r) => { if (!r.ok) throw new Error('world file'); return r.text(); }),
@@ -88,20 +94,29 @@ Promise.all([
 ]).then(([text, img]) => {
   // World file order: A, D, B, E, C, F
   const [A, D, B, E, C, F] = text.trim().split(/\s+/).map(Number);
-  world = { A, B, C, D, E, F };
+  if (Math.abs(B) > 1e-9 || Math.abs(D) > 1e-9) {
+    showStatus('map.jgw is from a rotated export. In QGIS set rotation to 0, export again, and upload both files.');
+    return;
+  }
+  world = { A, C, E, F };
   W = img.naturalWidth;
   H = img.naturalHeight;
 
-  imageBounds = L.latLngBounds([-H, 0], [0, W]);
-  L.imageOverlay(IMAGE, imageBounds).addTo(map);
-  map.setMaxBounds(imageBounds.pad(0.5));
+  // The image sits unrotated around the screen origin; CSS turns it.
+  const imgBounds = L.latLngBounds([-H / 2, -W / 2], [H / 2, W / 2]);
+  new RotatedImage(IMAGE, imgBounds).addTo(map);
+
+  // Area covered once turned
+  const ex = Math.abs(cosR) * W / 2 + Math.abs(sinR) * H / 2;
+  const ey = Math.abs(sinR) * W / 2 + Math.abs(cosR) * H / 2;
+  viewBounds = L.latLngBounds([-ey, -ex], [ey, ex]);
+  map.setMaxBounds(viewBounds.pad(0.3));
   map.options.maxBoundsViscosity = 1.0;
-  map.fitBounds(imageBounds);
+  map.fitBounds(viewBounds);
   map.setMinZoom(map.getZoom() - 1);
 
-  // Ground size of one pixel (Mercator metres x cos(latitude))
-  centreLatLng = imageToGps(W / 2 - 0.5, H / 2 - 0.5);
-  metresPerPixel = Math.hypot(A, D) * Math.cos(centreLatLng.lat * Math.PI / 180);
+  centreGps = L.Projection.SphericalMercator.unproject(L.point(C + A * (W / 2 - 0.5), F + E * (H / 2 - 0.5)));
+  metresPerPixel = Math.abs(A) * Math.cos(centreGps.lat * Math.PI / 180);
 
   addNorthArrow();
   startLocating();
@@ -111,20 +126,14 @@ Promise.all([
     : 'Could not load map.jpg.');
 });
 
-// ---------- North arrow (the map is rotated, so show where north is) ----------
+// ---------- North arrow ----------
 function addNorthArrow() {
-  const { A, B, D, E } = world;
-  const det = A * E - B * D;
-  // Pixel direction of one metre north (+y in Mercator)
-  const dCol = -B / det, dRow = A / det;
-  const angle = Math.atan2(dCol, -dRow) * 180 / Math.PI;  // clockwise from screen-up
-
   const North = L.Control.extend({
     options: { position: 'topright' },
     onAdd: function () {
       const div = L.DomUtil.create('div', 'ctrl-btn north');
       div.innerHTML =
-        `<svg width="30" height="30" viewBox="0 0 30 30" style="transform: rotate(${angle}deg)">` +
+        `<svg width="30" height="30" viewBox="0 0 30 30" style="transform: rotate(${ROTATION}deg)">` +
         '<path d="M15 3 L21 20 L15 16 L9 20 Z" fill="#c8553d"/>' +
         '<text x="15" y="29" text-anchor="middle" font-size="9" font-family="system-ui" ' +
         'font-weight="700" fill="#333">N</text></svg>';
@@ -167,12 +176,12 @@ map.on('dragstart', () => {
 
 function onPosition(pos) {
   const gps = L.latLng(pos.coords.latitude, pos.coords.longitude);
-  const here = gpsToImage(gps);
+  const [u, v] = gpsToImage(gps);
+  const here = imageToScreen(u, v);
   const accuracyPx = pos.coords.accuracy / metresPerPixel;
   lastPos = here;
 
   if (!dot) {
-    // Accuracy ring drawn in image pixels (radius converted from metres)
     ring = L.circle(here, { radius: accuracyPx, color: '#2a7de1', weight: 1,
                             fillColor: '#2a7de1', fillOpacity: 0.12 }).addTo(map);
     dot = L.circleMarker(here, { radius: 8, color: '#fff', weight: 3,
@@ -182,10 +191,11 @@ function onPosition(pos) {
     ring.setLatLng(here).setRadius(accuracyPx);
   }
 
-  if (imageBounds.contains(here)) {
+  const onMap = u >= 0 && u <= W && v >= 0 && v <= H;
+  if (onMap) {
     showStatus('');
   } else {
-    const km = gps.distanceTo(centreLatLng) / 1000;
+    const km = gps.distanceTo(centreGps) / 1000;
     showStatus(`You're ${km < 10 ? km.toFixed(1) : Math.round(km)} km from the property`);
   }
   if (following) map.panTo(here);
