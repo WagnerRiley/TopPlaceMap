@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Property Map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  #map { background: #eef1ea; }
+  #status {
+    position: absolute; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom));
+    transform: translateX(-50%); z-index: 1000; max-width: 85%;
+    background: rgba(255,255,255,0.96); color: #222; padding: 9px 16px;
+    border-radius: 20px; font: 14px/1.3 -apple-system, system-ui, sans-serif;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.3); text-align: center; display: none;
+  }
+  .locate-btn {
+    width: 44px; height: 44px; background: #fff; border: none; border-radius: 8px;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.35); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .locate-btn.following svg circle.inner { fill: #2a7de1; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="status"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// ============================================================================
+// No numbers to edit. Upload these two files from QGIS next to this page:
+//   map.jpg  - the exported map (project CRS EPSG:3857)
+//   map.jgw  - the world file QGIS writes when "Append georeference
+//              information" is ticked. It holds the image's exact position.
+// ============================================================================
+const IMAGE = 'map.jpg';
+const WORLD_FILE = 'map.jgw';
+
+const status = document.getElementById('status');
+function showStatus(msg) { status.textContent = msg; status.style.display = msg ? 'block' : 'none'; }
+
+const map = L.map('map', { attributionControl: false, maxZoom: 21 });
+let bounds = null;
+
+// Read the world file and the image size, then place the image exactly.
+// World file lines: pixel width, rotation, rotation, pixel height (negative),
+// x and y of the CENTRE of the top-left pixel (EPSG:3857 metres).
+Promise.all([
+  fetch(WORLD_FILE).then((r) => { if (!r.ok) throw new Error('world file'); return r.text(); }),
+  new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('image'));
+    img.src = IMAGE;
+  })
+]).then(([text, img]) => {
+  const v = text.trim().split(/\s+/).map(Number);
+  const [A, , , E, C, F] = v;
+  const west  = C - A / 2;
+  const north = F - E / 2;
+  const east  = west + A * img.naturalWidth;
+  const south = north + E * img.naturalHeight;
+
+  const sw = L.Projection.SphericalMercator.unproject(L.point(west, south));
+  const ne = L.Projection.SphericalMercator.unproject(L.point(east, north));
+  bounds = L.latLngBounds(sw, ne);
+
+  L.imageOverlay(IMAGE, bounds).addTo(map);
+  map.setMaxBounds(bounds.pad(0.6));
+  map.options.maxBoundsViscosity = 1.0;
+  map.fitBounds(bounds);
+  map.setMinZoom(map.getZoom() - 1);
+  startLocating();
+}).catch((err) => {
+  showStatus(err.message === 'world file'
+    ? 'Could not find map.jgw. Upload it next to index.html.'
+    : 'Could not load map.jpg.');
+});
+
+// ---------- "You are here" dot ----------
+let dot = null, ring = null, lastPos = null, following = false;
+
+const LocateControl = L.Control.extend({
+  options: { position: 'topright' },
+  onAdd: function () {
+    const btn = L.DomUtil.create('button', 'locate-btn');
+    btn.title = 'Show my location';
+    btn.innerHTML =
+      '<svg width="24" height="24" viewBox="0 0 24 24">' +
+      '<circle cx="12" cy="12" r="8" fill="none" stroke="#2a7de1" stroke-width="2"/>' +
+      '<circle class="inner" cx="12" cy="12" r="3" fill="none" stroke="#2a7de1" stroke-width="2"/>' +
+      '<path d="M12 1v4M12 19v4M1 12h4M19 12h4" stroke="#2a7de1" stroke-width="2"/></svg>';
+    L.DomEvent.disableClickPropagation(btn);
+    L.DomEvent.on(btn, 'click', () => {
+      if (!lastPos) { showStatus('Finding your location…'); return; }
+      following = !following;
+      btn.classList.toggle('following', following);
+      if (following) map.setView(lastPos, Math.max(map.getZoom(), 18));
+    });
+    this.btn = btn;
+    return btn;
+  }
+});
+const locateControl = new LocateControl().addTo(map);
+
+// Stop following when the user drags the map themselves
+map.on('dragstart', () => {
+  following = false;
+  locateControl.btn.classList.remove('following');
+});
+
+map.on('locationfound', (e) => {
+  lastPos = e.latlng;
+  if (!dot) {
+    ring = L.circle(e.latlng, { radius: e.accuracy, color: '#2a7de1', weight: 1,
+                                 fillColor: '#2a7de1', fillOpacity: 0.12 }).addTo(map);
+    dot = L.circleMarker(e.latlng, { radius: 8, color: '#fff', weight: 3,
+                                      fillColor: '#2a7de1', fillOpacity: 1 }).addTo(map);
+  } else {
+    dot.setLatLng(e.latlng);
+    ring.setLatLng(e.latlng).setRadius(e.accuracy);
+  }
+
+  if (bounds.contains(e.latlng)) {
+    showStatus('');
+  } else {
+    const km = map.distance(e.latlng, bounds.getCenter()) / 1000;
+    showStatus(`You're ${km < 10 ? km.toFixed(1) : Math.round(km)} km from the property`);
+  }
+  if (following) map.panTo(e.latlng);
+});
+
+map.on('locationerror', (e) => {
+  showStatus(e.code === 1
+    ? 'Location is turned off. Allow location access for this site to see where you are.'
+    : 'Waiting for GPS…');
+});
+
+function startLocating() {
+  map.locate({ watch: true, enableHighAccuracy: true, setView: false, maximumAge: 5000 });
+}
+
+// ---------- Offline support (keeps working after the first visit) ----------
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+</script>
+</body>
+</html>
