@@ -1,6 +1,6 @@
 // Saves the map on the phone after the first visit so it works without reception.
 // When you upload a new map image, change v1 to v2 (then v3, ...) so phones fetch the update.
-const CACHE = 'property-map-v2';
+const CACHE = 'property-map-v4';
 
 const FILES = [
   './',
